@@ -1,19 +1,3 @@
-"""
-Precise Color + Shape + Object Detector  (single window)
-
-Install once:
-    pip install opencv-python numpy ultralytics
-
-How to use:
-    * Click the tabs at the top (NORMAL / BLACK SCREEN) - or press TAB, V, 1, 2.
-    * Press Q (or ESC) to quit.
-
-What it detects:
-    * Real objects (bottle, scissors, cup, phone, ...) using a YOLOv8
-      *segmentation* model, so you get the object's true outline (not just a
-      box) and its color is measured only on the object itself.
-    * Colored shapes -> only Circle, Rectangle or Triangle (e.g. "Red Circle")
-"""
 import threading
 import time
 from collections import Counter, deque
@@ -26,23 +10,20 @@ try:
 except ImportError:
     YOLO = None
 
-# ----------------------------------------------------------------------------
-# Constants
-# ----------------------------------------------------------------------------
 WINDOW = "Precise Detector"
 DISP_W, TAB_H = 960, 44
-START_WINDOW_WIDTH = 900   # starting window width in pixels (change this if it's too big/small)
+START_WINDOW_WIDTH = 900
 
-# Fixed detection settings (edit these numbers here if you ever want to tune things)
-FIND_OBJECTS = True        # bottles, scissors, cups, phones, ...
-FIND_SHAPES = True         # colored circles / rectangles / triangles
-OBJECT_CONFIDENCE = 0.50   # higher = fewer false object detections
-COLOR_STRICTNESS = 80      # min color saturation (higher = only vivid colors)
-IGNORE_DARK_BELOW = 50     # min brightness (higher = skip darker pixels)
-HUE_WIDEN = 0              # 0-8, raise to accept more shades of each color
-MIN_SHAPE_AREA = 800       # ignore shapes smaller than this many pixels
-SHAPE_STRICTNESS = 3       # 1-10, higher = shape must match more exactly
-LIGHTING_FIX = False       # True evens out shadows and glare
+FIND_OBJECTS = True
+FIND_SHAPES = True
+OBJECT_CONFIDENCE = 0.30
+CLASS_CONFIDENCE = {"Scissors": 0.20}
+COLOR_STRICTNESS = 80
+IGNORE_DARK_BELOW = 50
+HUE_WIDEN = 0
+MIN_SHAPE_AREA = 800
+SHAPE_STRICTNESS = 3
+LIGHTING_FIX = False
 
 COLORS_BGR = {
     "Red": (0, 0, 255),
@@ -60,7 +41,7 @@ HUE_RANGES = {
 
 MIN_SOLIDITY = 0.75
 MAX_AREA_FRACTION = 0.60
-OBJECT_COLOR_MIN_FRACTION = 0.15   # share of the object's own pixels needed to name a color
+OBJECT_COLOR_MIN_FRACTION = 0.15
 
 TRACK_MATCH_DIST = 80
 TRACK_MAX_MISSED = 10
@@ -71,9 +52,6 @@ LOCK_MIN_RATIO = 0.60
 CENTER_SMOOTHING = 0.6
 
 
-# ----------------------------------------------------------------------------
-# Color masks
-# ----------------------------------------------------------------------------
 def build_limits(hue_widen, s_min, v_min):
     limits = {}
     for name, ranges in HUE_RANGES.items():
@@ -87,10 +65,7 @@ def build_limits(hue_widen, s_min, v_min):
     return limits
 
 
-# ----------------------------------------------------------------------------
-# Geometric shape classification (for plain colored blobs)
-# ----------------------------------------------------------------------------
-def _angle(a, b, c):
+def corner_angle(a, b, c):
     v1, v2 = a - b, c - b
     d = np.linalg.norm(v1) * np.linalg.norm(v2)
     if d == 0:
@@ -99,22 +74,12 @@ def _angle(a, b, c):
 
 
 def classify_shape(contour, strictness=5):
-    """Return (shape, outline) where shape is only Circle / Rectangle / Triangle.
-
-    Decision uses the measured width and height of the tightest rotated box
-    around the shape (works at any rotation):
-        extent   = shape area / (width * height)   rectangle ~1.0, circle ~0.79, triangle ~0.5
-        aspect   = short side / long side          circle ~1.0
-        tri_fill = shape area / smallest enclosing triangle area   triangle ~1.0
-        circ_fill= shape area / smallest enclosing circle area     circle ~1.0
-    `strictness` (1-10) tightens all the thresholds together.
-    """
     t = np.clip(strictness, 1, 10) / 10.0
-    rect_extent_min = 0.80 + 0.12 * t       # 0.81 .. 0.92
-    tri_fill_min = 0.80 + 0.14 * t          # 0.81 .. 0.94
-    circ_circularity_min = 0.76 + 0.14 * t  # 0.77 .. 0.90
-    circ_fill_min = 0.74 + 0.14 * t         # 0.75 .. 0.88
-    circ_aspect_min = 0.75 + 0.15 * t       # 0.76 .. 0.90
+    rect_extent_min = 0.80 + 0.12 * t
+    tri_fill_min = 0.80 + 0.14 * t
+    circ_circularity_min = 0.76 + 0.14 * t
+    circ_fill_min = 0.74 + 0.14 * t
+    circ_aspect_min = 0.75 + 0.15 * t
 
     hull = cv2.convexHull(contour)
     hull_area = cv2.contourArea(hull)
@@ -125,53 +90,44 @@ def classify_shape(contour, strictness=5):
     if peri == 0:
         return None, None
 
-    (rcx, rcy), (w, h), _ = cv2.minAreaRect(hull)
+    rect = cv2.minAreaRect(hull)
+    w, h = rect[1]
     if w <= 0 or h <= 0:
         return None, None
     extent = area / (w * h)
     aspect = min(w, h) / max(w, h)
     circularity = 4 * np.pi * hull_area / (peri * peri)
 
-    # 1) Rectangle: fills its rotated bounding box almost completely
     if extent >= rect_extent_min:
-        box = cv2.boxPoints(cv2.minAreaRect(hull))
-        return "Rectangle", np.round(box).astype(np.int32).reshape(-1, 1, 2)
+        return "Rectangle", np.round(cv2.boxPoints(rect)).astype(np.int32).reshape(-1, 1, 2)
 
-    # 2) Circle: width ~= height, round, and fills its enclosing circle
-    (ccx, ccy), radius = cv2.minEnclosingCircle(hull)
+    (cx, cy), radius = cv2.minEnclosingCircle(hull)
     circ_fill = area / (np.pi * radius * radius) if radius > 0 else 0
-    # A real circle has no distinct corners; a hexagon/octagon does (few polygon vertices).
-    n_corners = len(cv2.approxPolyDP(hull, 0.01 * peri, True))
+    corners = len(cv2.approxPolyDP(hull, 0.01 * peri, True))
     if (aspect >= circ_aspect_min and circularity >= circ_circularity_min
-            and circ_fill >= circ_fill_min and n_corners >= 8):
-        pts = cv2.ellipse2Poly((int(ccx), int(ccy)), (int(radius), int(radius)), 0, 0, 360, 6)
+            and circ_fill >= circ_fill_min and corners >= 8):
+        pts = cv2.ellipse2Poly((int(cx), int(cy)), (int(radius), int(radius)), 0, 0, 360, 6)
         return "Circle", pts.reshape(-1, 1, 2).astype(np.int32)
 
-    # 3) Triangle: fills its smallest enclosing triangle
     tri_area, tri = cv2.minEnclosingTriangle(hull)
     if tri is not None and tri_area > 0 and area / tri_area >= tri_fill_min:
         return "Triangle", np.round(tri).astype(np.int32).reshape(-1, 1, 2)
 
-    # 4) Fallback for tilted / blurry real-world shapes: count the corners instead
     approx = cv2.approxPolyDP(hull, 0.03 * peri, True)
-    n = len(approx)
-    if n == 3:
+    if len(approx) == 3:
         return "Triangle", approx
-    if n == 4:
+    if len(approx) == 4:
         p = approx.reshape(-1, 2).astype(np.float64)
-        angles = [_angle(p[i - 1], p[i], p[(i + 1) % 4]) for i in range(4)]
-        if all(60 <= a <= 120 for a in angles):     # allows perspective skew
+        angles = [corner_angle(p[i - 1], p[i], p[(i + 1) % 4]) for i in range(4)]
+        if all(60 <= a <= 120 for a in angles):
             return "Rectangle", approx
-    if n >= 7 and aspect >= 0.70 and circularity >= 0.75:
-        pts = cv2.ellipse2Poly((int(ccx), int(ccy)), (int(radius), int(radius)), 0, 0, 360, 6)
-        return "Circle", pts.reshape(-1, 1, 2).astype(np.int32)
+
+    if corners >= 8 and circularity >= 0.80 and aspect >= 0.70:
+        return "Circle", hull
 
     return None, None
 
 
-# ----------------------------------------------------------------------------
-# Object recognition on a background thread (keeps the UI smooth)
-# ----------------------------------------------------------------------------
 class ObjectDetector:
     MODELS = {
         "Fast": ("yolov8n-seg.pt", 640),
@@ -186,8 +142,7 @@ class ObjectDetector:
         self._results = []
         self._stop = False
         self.status = "starting..."
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        threading.Thread(target=self._run, daemon=True).start()
 
     def submit(self, frame, mode, conf):
         with self._lock:
@@ -221,20 +176,21 @@ class ObjectDetector:
                     self.status = f"loading {name} (first run downloads it)..."
                     model = YOLO(name)
                     loaded = name
-                res = model(
-                    frame, conf=conf, imgsz=imgsz, iou=0.5,
-                    agnostic_nms=True, verbose=False,
-                )[0]
-                names = res.names
+                floor = min([conf] + list(CLASS_CONFIDENCE.values()))
+                res = model(frame, conf=floor, imgsz=imgsz, iou=0.5,
+                            agnostic_nms=True, verbose=False)[0]
                 polys = res.masks.xy if res.masks is not None else None
                 out = []
                 for i, b in enumerate(res.boxes):
+                    cls_name = res.names[int(b.cls[0])].title()
+                    if float(b.conf[0]) < CLASS_CONFIDENCE.get(cls_name, conf):
+                        continue
                     x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
                     poly = None
                     if polys is not None and i < len(polys) and len(polys[i]) >= 3:
                         poly = np.round(polys[i]).astype(np.int32).reshape(-1, 1, 2)
                     out.append({
-                        "name": names[int(b.cls[0])].title(),
+                        "name": cls_name,
                         "conf": float(b.conf[0]),
                         "box": (x1, y1, x2, y2),
                         "poly": poly,
@@ -248,7 +204,6 @@ class ObjectDetector:
 
 
 def default_accuracy_index():
-    """Pick 'Precise' automatically when a GPU is available, else 'Balanced'."""
     try:
         import torch
         if torch.cuda.is_available():
@@ -261,9 +216,6 @@ def default_accuracy_index():
     return 1
 
 
-# ----------------------------------------------------------------------------
-# Tracking (keeps labels stable between frames)
-# ----------------------------------------------------------------------------
 class Track:
     def __init__(self, tid, key, center):
         self.id, self.key = tid, key
@@ -305,15 +257,11 @@ def assign_detections(tracks, detections):
     return matches, used_d
 
 
-# ----------------------------------------------------------------------------
-# Drawing helpers
-# ----------------------------------------------------------------------------
 def box_to_poly(x1, y1, x2, y2):
     return np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32).reshape(-1, 1, 2)
 
 
 def dominant_color_in_poly(masks, poly, W, H):
-    """Which of our 4 colors covers the most of the object's OWN pixels."""
     x, y, w, h = cv2.boundingRect(poly)
     x1, y1 = max(0, x), max(0, y)
     x2, y2 = min(W, x + w), min(H, y + h)
@@ -321,7 +269,7 @@ def dominant_color_in_poly(masks, poly, W, H):
         return None
     local = np.zeros((y2 - y1, x2 - x1), np.uint8)
     cv2.fillPoly(local, [poly - np.array([x1, y1], dtype=np.int32)], 255)
-    eroded = cv2.erode(local, np.ones((5, 5), np.uint8))   # ignore blurry edge pixels
+    eroded = cv2.erode(local, np.ones((5, 5), np.uint8))
     if cv2.countNonZero(eroded) > 50:
         local = eroded
     area = float(cv2.countNonZero(local))
@@ -362,9 +310,6 @@ def put_outlined(img, text, org, scale=0.55, color=(255, 255, 255)):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1)
 
 
-# ----------------------------------------------------------------------------
-# Tab bar UI
-# ----------------------------------------------------------------------------
 def inside(rect, x, y):
     return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
 
@@ -387,7 +332,7 @@ def build_ui(video, view, layout, status_lines):
         active = idx == view
         cv2.rectangle(ui, rect[:2], rect[2:], (60, 170, 60) if active else (75, 75, 75), -1)
         cv2.rectangle(ui, rect[:2], rect[2:], (255, 255, 255) if active else (130, 130, 130), 1)
-        (tw, th), _ = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        (tw, _), _ = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cx = (rect[0] + rect[2]) // 2 - tw // 2
         cv2.putText(ui, name, (cx, rect[1] + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
     cv2.putText(ui, "or click the picture / press SPACE", (410, 29),
@@ -395,9 +340,6 @@ def build_ui(video, view, layout, status_lines):
     return ui
 
 
-# ----------------------------------------------------------------------------
-# Main
-# ----------------------------------------------------------------------------
 def main():
     print("Starting Precise Detector...")
 
@@ -417,30 +359,26 @@ def main():
     H, W = frame.shape[:2]
     disp_h = int(DISP_W * H / W)
 
-    accuracy = ['Fast', 'Balanced', 'Precise'][default_accuracy_index()]
+    acc_names = ["Fast", "Balanced", "Precise"]
+    acc_i = default_accuracy_index()
+    obj_conf = OBJECT_CONFIDENCE
     layout = Layout(disp_h)
     state = {"view": 0}
 
     def on_mouse(event, x, y, flags, param):
-        # Right-click anywhere = switch view
         if event == cv2.EVENT_RBUTTONDOWN:
             state["view"] = 1 - state["view"]
             return
         if event != cv2.EVENT_LBUTTONDOWN:
             return
-        hit_tab = False
         for idx, rect in enumerate(layout.tabs):
             if inside(rect, x, y):
                 state["view"] = idx
-                hit_tab = True
-        # Left-click on the video picture itself = switch view
-        if not hit_tab and x < DISP_W and TAB_H <= y < TAB_H + layout.disp_h:
+                return
+        if x < DISP_W and TAB_H <= y < TAB_H + layout.disp_h:
             state["view"] = 1 - state["view"]
-            return
 
-    # Resizable window: drag the edges / maximize button, or press [ and ] to shrink / grow
-    ui_w = DISP_W
-    ui_h = TAB_H + disp_h
+    ui_w, ui_h = DISP_W, TAB_H + disp_h
     win_w = START_WINDOW_WIDTH
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
     cv2.resizeWindow(WINDOW, win_w, int(win_w * ui_h / ui_w))
@@ -450,6 +388,7 @@ def main():
     open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    max_area = MAX_AREA_FRACTION * H * W
 
     tracks, next_id = {}, 0
     last_announced = set()
@@ -463,29 +402,16 @@ def main():
             print("Failed to grab frame.")
             break
 
-        # ---- read settings -------------------------------------------------
-        conf = OBJECT_CONFIDENCE
-        objects_on = FIND_OBJECTS
-        shapes_on = FIND_SHAPES
-        s_min = COLOR_STRICTNESS
-        v_min = IGNORE_DARK_BELOW
-        hue_widen = HUE_WIDEN
-        min_area = MIN_SHAPE_AREA
-        shape_strict = SHAPE_STRICTNESS
-        light_fix = LIGHTING_FIX
-        max_area = MAX_AREA_FRACTION * H * W
-
-        # ---- color masks ---------------------------------------------------
         smooth = cv2.bilateralFilter(frame, 5, 50, 50)
         hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
-        if light_fix:
+        if LIGHTING_FIX:
             hsv[:, :, 2] = clahe.apply(hsv[:, :, 2])
 
         black_screen = np.zeros_like(frame)
         masks = {}
-        for name, rngs in build_limits(hue_widen, s_min, v_min).items():
+        for name, ranges in build_limits(HUE_WIDEN, COLOR_STRICTNESS, IGNORE_DARK_BELOW).items():
             m = None
-            for lo, hi in rngs:
+            for lo, hi in ranges:
                 part = cv2.inRange(hsv, lo, hi)
                 m = part if m is None else cv2.bitwise_or(m, part)
             m = cv2.morphologyEx(m, cv2.MORPH_OPEN, open_k)
@@ -494,11 +420,10 @@ def main():
             black_screen[m > 0] = COLORS_BGR[name]
 
         detections = []
-
-        # ---- objects (from the background thread) ---------------------------
         object_polys = []
-        if detector is not None and objects_on:
-            detector.submit(frame, accuracy, conf)
+
+        if detector is not None and FIND_OBJECTS:
+            detector.submit(frame, acc_names[acc_i], obj_conf)
             for r in detector.results():
                 poly = r["poly"] if r["poly"] is not None else box_to_poly(*r["box"])
                 col = dominant_color_in_poly(masks, poly, W, H)
@@ -519,18 +444,17 @@ def main():
         elif detector is not None:
             detector.clear()
 
-        # ---- plain colored shapes ------------------------------------------
         blobs_seen = 0
-        if shapes_on:
+        if FIND_SHAPES:
             blobs = []
             for name, m in masks.items():
                 contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 for cnt in contours:
                     area = cv2.contourArea(cnt)
-                    if area < min_area or area > max_area:
+                    if area < MIN_SHAPE_AREA or area > max_area:
                         continue
                     blobs_seen += 1
-                    shape, poly = classify_shape(cnt, shape_strict)
+                    shape, poly = classify_shape(cnt, SHAPE_STRICTNESS)
                     if shape is None:
                         continue
                     M = cv2.moments(cnt)
@@ -539,7 +463,7 @@ def main():
                     cx, cy = M["m10"] / M["m00"], M["m01"] / M["m00"]
                     if any(cv2.pointPolygonTest(op, (float(cx), float(cy)), False) >= 0
                            for op in object_polys):
-                        continue   # already part of a recognized object
+                        continue
                     blobs.append({
                         "key": f"blob:{name}", "label": f"{name} {shape}",
                         "bgr": COLORS_BGR[name], "approx": poly,
@@ -559,7 +483,6 @@ def main():
                     kept.append(cand)
             detections.extend(kept)
 
-        # ---- tracking ---------------------------------------------------------
         existing = set(tracks.keys())
         matches, used_d = assign_detections(tracks, detections)
         matched = set()
@@ -578,11 +501,9 @@ def main():
             tracks[next_id] = trk
             next_id += 1
 
-        # ---- draw the selected tab ----------------------------------------------
         view = state["view"]
         canvas = frame.copy() if view == 0 else black_screen
-        active = draw_tracks(canvas, tracks)
-        active_set = set(active)
+        active_set = set(draw_tracks(canvas, tracks))
 
         if active_set != last_announced:
             for item in sorted(active_set - last_announced):
@@ -601,29 +522,38 @@ def main():
 
         if detector is None:
             obj_status = "Objects: OFF - run  pip install ultralytics"
-        elif not objects_on:
+        elif not FIND_OBJECTS:
             obj_status = "Objects: turned off"
         else:
-            obj_status = f"Objects: {detector.status}"
-        shape_status = (f"Shapes: {len([d for d in detections if d['key'].startswith('blob')])} found "
-                        f"({blobs_seen} colored blobs checked)") if shapes_on else "Shapes: turned off"
-        status_lines = [shape_status, obj_status, f"FPS {fps:.0f}  |  SPACE = switch view  |  [ ] = resize  |  Q = quit"]
+            obj_status = (f"Objects: {detector.status} | accuracy {acc_names[acc_i]} | "
+                          f"confidence {obj_conf * 100:.0f}%")
+        n_shapes = sum(1 for d in detections if d["key"].startswith("blob"))
+        shape_status = (f"Shapes: {n_shapes} found ({blobs_seen} colored blobs checked)"
+                        if FIND_SHAPES else "Shapes: turned off")
+        status_lines = [shape_status, obj_status,
+                        f"FPS {fps:.0f} | SPACE view | A accuracy | - + confidence | [ ] resize | Q quit"]
 
         cv2.imshow(WINDOW, build_ui(canvas, view, layout, status_lines))
 
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), 27):
             break
-        if key in (9, 32, ord("v"), ord("V")):      # TAB, SPACE, V = toggle
+        if key in (9, 32, ord("v"), ord("V")):
             state["view"] = 1 - state["view"]
-        elif key in (ord("1"), ord("n"), ord("N")):  # 1 or N = normal
+        elif key in (ord("1"), ord("n"), ord("N")):
             state["view"] = 0
-        elif key in (ord("2"), ord("b"), ord("B")):  # 2 or B = black screen
+        elif key in (ord("2"), ord("b"), ord("B")):
             state["view"] = 1
-        elif key == ord("["):                        # [ = shrink window
+        elif key in (ord("a"), ord("A")):
+            acc_i = (acc_i + 1) % len(acc_names)
+        elif key in (ord("-"), ord("_")):
+            obj_conf = max(0.10, round(obj_conf - 0.05, 2))
+        elif key in (ord("="), ord("+")):
+            obj_conf = min(0.90, round(obj_conf + 0.05, 2))
+        elif key == ord("["):
             win_w = max(600, int(win_w * 0.9))
             cv2.resizeWindow(WINDOW, win_w, int(win_w * ui_h / ui_w))
-        elif key == ord("]"):                        # ] = grow window
+        elif key == ord("]"):
             win_w = min(2400, int(win_w * 1.1))
             cv2.resizeWindow(WINDOW, win_w, int(win_w * ui_h / ui_w))
 
